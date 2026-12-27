@@ -1,4 +1,5 @@
 import codecs
+import errno
 import io
 import os
 import sys
@@ -1442,3 +1443,74 @@ for initialized in (False, True):
     pair.__init__(BytesIO(b"ok"), BytesIO())
     assert pair.read() == b"ok"
     pair.close()
+
+
+def check_fileio_name_initialization_failure():
+    class RejectName(io.FileIO):
+        def __setattr__(self, name, value):
+            if name == "name" and self.reject_name:
+                raise RuntimeError("reject name")
+            super().__setattr__(name, value)
+
+    with TemporaryDirectory() as directory:
+        path = os.path.join(directory, "data")
+        with open(path, "wb") as file:
+            file.write(b"x")
+
+        for initialized in (False, True):
+            for use_descriptor in (False, True):
+                raw = RejectName.__new__(RejectName)
+                try:
+                    raw.reject_name = False
+                    if initialized:
+                        raw.__init__(path)
+                    raw.reject_name = True
+                    with open(path, "rb", buffering=0) as supplied:
+                        source = supplied.fileno() if use_descriptor else path
+                        with assert_raises(RuntimeError) as error:
+                            raw.__init__(source)
+                        assert str(error.exception) == "reject name"
+                        assert raw.closed
+                        assert supplied.read() == b"x"
+                    raw.reject_name = False
+                    raw.__init__(path)
+                    assert raw.read() == b"x"
+                finally:
+                    raw.close()
+
+
+check_fileio_name_initialization_failure()
+
+
+def check_fileio_directory_initialization_failure():
+    with TemporaryDirectory() as directory:
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            for source in (directory, fd):
+                raw = FileIO.__new__(FileIO)
+                try:
+                    with assert_raises(IsADirectoryError) as error:
+                        raw.__init__(source)
+                    assert error.exception.filename == source
+                    assert raw.closed
+                finally:
+                    raw.close()
+            assert os.fstat(fd).st_ino == os.stat(directory).st_ino
+        finally:
+            os.close(fd)
+
+        opened = os.open(directory, os.O_RDONLY)
+        raw = FileIO.__new__(FileIO)
+        try:
+            with assert_raises(IsADirectoryError):
+                raw.__init__(directory, opener=lambda path, flags: opened)
+            assert raw.closed
+            with assert_raises(OSError) as error:
+                os.fstat(opened)
+            assert error.exception.errno == errno.EBADF
+        finally:
+            raw.close()
+
+
+if sys.platform in ("linux", "darwin"):
+    check_fileio_directory_initialization_failure()
